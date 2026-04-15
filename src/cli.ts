@@ -7,7 +7,7 @@
  *   oneshot --task task.json --container        # Run in Docker
  *   oneshot --task "Build a REST API" --lang ts # Inline task
  */
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runOneShotAgent } from "./agent.js";
@@ -33,7 +33,7 @@ function parseArgs(argv: string[]): {
   const args = argv.slice(2);
   const result: ReturnType<typeof parseArgs> = {
     container: false,
-    workDir: process.cwd(),
+    workDir: resolve(process.cwd(), "workspace"),
     allowNetwork: false,
     skillPaths: [],
     push: false,
@@ -162,6 +162,9 @@ async function main(): Promise<void> {
   }
 
   if (parsed.push) task.pushOnComplete = true;
+
+  // Ensure workdir exists
+  mkdirSync(parsed.workDir, { recursive: true });
 
   const config: AgentConfig = {
     workDir: parsed.workDir,

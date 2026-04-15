@@ -14,6 +14,7 @@
  * Each iteration, the planner receives the verifier's diagnostics
  * and creates a targeted fix plan instead of rebuilding from scratch.
  */
+import { join } from "node:path";
 import type { Api, Model } from "@mariozechner/pi-ai";
 import { AuthStorage, ModelRegistry } from "@mariozechner/pi-coding-agent";
 import { GitOps } from "./git.js";
@@ -111,6 +112,8 @@ export async function orchestrate(task: TaskSpec, config: AgentConfig): Promise<
     return agent;
   };
 
+  const sessionsDir = config.projectRoot ? join(config.projectRoot, "sessions") : undefined;
+
   const baseOpts: RunSubagentOptions = {
     cwd,
     authStorage,
@@ -118,6 +121,7 @@ export async function orchestrate(task: TaskSpec, config: AgentConfig): Promise<
     defaultModel,
     maxTurns: config.maxTurnsPerAgent ?? 30,
     onOutput: (delta) => process.stdout.write(delta),
+    sessionsDir,
   };
 
   console.log("=".repeat(60));
@@ -180,8 +184,8 @@ export async function orchestrate(task: TaskSpec, config: AgentConfig): Promise<
 
     console.log(`\n▸ PLAN${tag}\n`);
 
-    const planPrompt = isRetry
-      ? buildFixPlanPrompt(goalAnalysis, lastVerification!, task)
+    const planPrompt = isRetry && lastVerification
+      ? buildFixPlanPrompt(goalAnalysis, lastVerification, task)
       : buildInitialPlanPrompt(goalAnalysis, task);
 
     const planResult = await runSubagent(getAgent("planner"), planPrompt, baseOpts);

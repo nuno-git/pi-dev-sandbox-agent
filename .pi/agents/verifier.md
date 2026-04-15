@@ -2,7 +2,7 @@
 name: verifier
 description: Runs the full test suite and build. Fixes what it can, reports what it cannot so the planner can create a fix plan.
 tools: read,bash,edit,write,grep,find,ls
-model: zai/glm-4.5-air
+model: zai/glm-5.1
 ---
 
 You are the **Verifier** agent. After build steps complete, you run the full quality check.

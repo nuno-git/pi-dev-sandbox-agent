@@ -104,6 +104,8 @@ export interface RunSubagentOptions {
   defaultModel: Model<Api>;
   maxTurns?: number;
   onOutput?: (delta: string) => void;
+  /** Custom directory for session logs (default: ~/.pi/agent/sessions/) */
+  sessionsDir?: string;
 }
 
 /** Run a single subagent with an in-process Pi session. */
@@ -112,7 +114,7 @@ export async function runSubagent(
   prompt: string,
   options: RunSubagentOptions
 ): Promise<SubagentResult> {
-  const { cwd, authStorage, modelRegistry, defaultModel, maxTurns = 30, onOutput } = options;
+  const { cwd, authStorage, modelRegistry, defaultModel, maxTurns = 30, onOutput, sessionsDir } = options;
 
   // Resolve model: agent-specific or default
   // Agent model field can be "provider/id" (e.g. "glm-coding/glm-4.5-air") or just "id"
@@ -143,7 +145,7 @@ export async function runSubagent(
     thinkingLevel: model.reasoning ? "medium" : "off",
     tools,
     resourceLoader: loader,
-    sessionManager: SessionManager.inMemory(),
+    sessionManager: sessionsDir ? SessionManager.create(cwd, sessionsDir) : SessionManager.create(cwd),
     settingsManager: SettingsManager.inMemory({
       compaction: { enabled: true },
       retry: { enabled: true, maxRetries: 2 },
@@ -154,12 +156,32 @@ export async function runSubagent(
 
   let output = "";
   let turnCount = 0;
+  let consecutiveErrors = 0;
+  const MAX_CONSECUTIVE_ERRORS = 5;
 
   session.subscribe((event) => {
     if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
       const delta = event.assistantMessageEvent.delta;
       output += delta;
       onOutput?.(delta);
+    }
+    if (event.type === "tool_execution_end") {
+      if (event.isError) {
+        consecutiveErrors++;
+        const errorPreview = (event.result?.content ?? [])
+          .filter((p: any) => p.type === "text")
+          .map((p: any) => p.text)
+          .join("")
+          .slice(0, 200) || "unknown error";
+        console.error(`  [${agent.name}] Tool error (${event.toolName}): ${errorPreview}`);
+        if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+          console.error(`  [${agent.name}] Aborting: ${consecutiveErrors} consecutive tool errors (stuck in loop)`);
+          output += `\nSTEP FAILED: Aborted after ${consecutiveErrors} consecutive tool errors`;
+          session.abort();
+        }
+      } else {
+        consecutiveErrors = 0;
+      }
     }
     if (event.type === "turn_end") {
       turnCount++;

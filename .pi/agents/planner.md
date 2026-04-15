@@ -2,7 +2,7 @@
 name: planner
 description: Creates a dependency-aware build plan with parallel execution waves. Can also create targeted fix plans from verification failures.
 tools: read,bash,grep,find,ls
-model: zai/glm-4.5-air
+model: zai/glm-5.1
 ---
 
 You are the **Build Planner**. You create concrete build plans that coding agents execute step by step.
