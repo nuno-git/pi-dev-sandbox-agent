@@ -17,7 +17,13 @@
 import { join } from "node:path";
 import type { Api, Model } from "@mariozechner/pi-ai";
 import { AuthStorage, ModelRegistry } from "@mariozechner/pi-coding-agent";
-import { GitOps } from "./git.js";
+import { mintInstallationToken } from "./github/app.js";
+import { ensurePullRequest } from "./github/pr.js";
+import { Journal, printRunSummary } from "./journal.js";
+import { pushBundleIsolated } from "./sandbox/bundle-push.js";
+import { defaultSandboxLaunchOptions, launchSandbox, type RunningSandbox } from "./sandbox/lifecycle.js";
+import { SandboxGitOps } from "./sandbox/sandbox-git.js";
+import { cloneSourceIntoSandbox } from "./sandbox/source-clone.js";
 import {
   discoverAgents,
   runSubagent,
@@ -61,16 +67,63 @@ export async function orchestrate(task: TaskSpec, config: AgentConfig): Promise<
   const errors: string[] = [];
   const allStepResults: StepResult[] = [];
 
-  // ── Git setup ──
-  const git = new GitOps(cwd);
-  git.init();
+  // ── Journal setup ──
+  const runTimestamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const runsRoot = config.projectRoot ? join(config.projectRoot, "sessions", "runs") : join(cwd, "runs");
+  const journalDir = join(runsRoot, runTimestamp);
+  const journal = new Journal(journalDir, task);
 
-  const slug = task.description
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .slice(0, 40);
-  const branch = task.branch ?? `feat/${slug}`;
-  git.createBranch(branch);
+  // ── Sandbox lifecycle (always on) ──
+  const launchOpts = {
+    ...defaultSandboxLaunchOptions(),
+    ...(config.sandbox?.image ? { image: config.sandbox.image } : {}),
+    ...(config.sandbox?.memoryLimit ? { memoryLimit: config.sandbox.memoryLimit } : {}),
+    ...(config.sandbox?.cpuLimit ? { cpuLimit: config.sandbox.cpuLimit } : {}),
+    ...(config.sandbox?.pidsLimit ? { pidsLimit: config.sandbox.pidsLimit } : {}),
+    ...(config.sandbox?.allowNetwork !== undefined ? { allowNetwork: config.sandbox.allowNetwork } : {}),
+    ...(config.sandbox?.timeoutSec ? { timeoutSec: config.sandbox.timeoutSec } : {}),
+  };
+  console.log(`[sandbox] launching ${launchOpts.runtime} (${launchOpts.memoryLimit} mem, ${launchOpts.cpuLimit} cpu)`);
+  journal.sandboxStart("(pending)", launchOpts.runtime);
+  const sandbox: RunningSandbox = await launchSandbox(launchOpts);
+  journal.sandboxReady();
+  journal.write("sandbox_ready", { containerName: sandbox.containerName, hostPort: sandbox.hostPort });
+  console.log(`[sandbox] ready: ${sandbox.containerName}`);
+
+  // ── Git setup ──
+  // If task.sourceRepoUrl is set, mint a token on the host, clone that repo,
+  // and ship the bundle into the sandbox. The sandbox still sees no credential
+  // and no URL — just opaque packfile bytes. If unset, we initialise an empty
+  // repo (original behaviour).
+  const git = new SandboxGitOps(sandbox.client);
+
+  if (task.sourceRepoUrl) {
+    const cloneToken = await resolvePushToken(config);
+    if (!cloneToken) {
+      throw new Error(
+        "task.sourceRepoUrl set but no credentials: provide sandbox.githubApp or sandbox.pushToken",
+      );
+    }
+    const sourceBranch = task.sourceBranch ?? "colab-dev";
+    console.log(`[sandbox] cloning ${task.sourceRepoUrl}@${sourceBranch} into sandbox`);
+    journal.sourceClone(task.sourceRepoUrl, sourceBranch);
+    await cloneSourceIntoSandbox(
+      sandbox.client,
+      { host: "127.0.0.1", port: sandbox.hostPort, authToken: sandbox.authToken },
+      { remoteUrl: task.sourceRepoUrl, branch: sourceBranch, token: cloneToken },
+    );
+    console.log(`[sandbox] clone complete`);
+  } else {
+    await git.init({ remoteUrl: config.sandbox?.remoteUrl });
+  }
+
+  // Start on a throwaway branch so we never commit onto the source branch
+  // (e.g. colab-dev) inside the sandbox. The analyst proposes a semantic name
+  // as part of its JSON output, and we rename after analysis runs. If the
+  // user pinned `task.branch`, that wins.
+  const initialBranch = task.branch ?? `oneshot-run-${Date.now().toString(36)}`;
+  await git.createBranch(initialBranch);
+  let branch = initialBranch;
 
   // ── Set up model providers ──
   const authStorage = AuthStorage.create();
@@ -84,8 +137,11 @@ export async function orchestrate(task: TaskSpec, config: AgentConfig): Promise<
     console.log(`  Z.AI: key set (${zaiModels.length} built-in models available)`);
   }
 
-  // Resolve default model
-  const modelSpec = config.model ?? "claude-sonnet-4-5";
+  // Resolve default model — used only if an agent's .pi/agents/*.md omits a
+  // model: field. All current agents specify zai/glm-5.1, so this fallback is
+  // usually dead code; keep it aligned with the agents so no one accidentally
+  // introduces an Anthropic dependency by forgetting a frontmatter field.
+  const modelSpec = config.model ?? "zai/glm-5.1";
   let defaultModel: Model<Api> | undefined;
   if (modelSpec.includes("/")) {
     const [prov, id] = modelSpec.split("/", 2);
@@ -112,7 +168,8 @@ export async function orchestrate(task: TaskSpec, config: AgentConfig): Promise<
     return agent;
   };
 
-  const sessionsDir = config.projectRoot ? join(config.projectRoot, "sessions") : undefined;
+  // Pi's per-subagent transcripts land in the same per-run directory as our journal.
+  const sessionsDir = journalDir;
 
   const baseOpts: RunSubagentOptions = {
     cwd,
@@ -122,6 +179,8 @@ export async function orchestrate(task: TaskSpec, config: AgentConfig): Promise<
     maxTurns: config.maxTurnsPerAgent ?? 30,
     onOutput: (delta) => process.stdout.write(delta),
     sessionsDir,
+    sandboxClient: sandbox?.client,
+    journal,
   };
 
   console.log("=".repeat(60));
@@ -140,6 +199,7 @@ export async function orchestrate(task: TaskSpec, config: AgentConfig): Promise<
   // PHASE 1: ANALYZE (runs once)
   // ═══════════════════════════════════════════════════════════
 
+  journal.phaseStart("ANALYZE", 0);
   console.log("\n▸ PHASE 1: ANALYZE\n");
 
   const taskPrompt = [
@@ -150,6 +210,9 @@ export async function orchestrate(task: TaskSpec, config: AgentConfig): Promise<
     task.testCommand ? `## Test command: ${task.testCommand}` : "",
     task.buildCommand ? `## Build command: ${task.buildCommand}` : "",
     ``,
+    `The full repository is cloned at /workspace with every branch available locally.`,
+    `Use \`git branch -a\` to see what exists before proposing a branchName — do not reuse an existing name.`,
+    ``,
     `Analyze this task and produce your JSON output.`,
   ].filter(Boolean).join("\n");
 
@@ -157,17 +220,45 @@ export async function orchestrate(task: TaskSpec, config: AgentConfig): Promise<
 
   if (!analysisResult.success) {
     errors.push(`Analyst failed: ${analysisResult.error ?? "unknown"}`);
+    sandbox.stop();
+    journal.sandboxStop();
+    for (const e of errors) journal.error(e);
+    await journal.close(false);
     return result(false, branch, commits, errors, allStepResults, 0, goalAnalysis, buildPlan);
   }
 
   goalAnalysis = extractJson<GoalAnalysis>(analysisResult.output) ?? undefined;
   if (!goalAnalysis) {
     errors.push("Analyst did not produce valid JSON output");
+    sandbox.stop();
+    journal.sandboxStop();
+    for (const e of errors) journal.error(e);
+    await journal.close(false);
     return result(false, branch, commits, errors, allStepResults, 0, goalAnalysis, buildPlan);
   }
 
-  commits.push(git.commit("chore: goal analysis complete"));
-  console.log(`\n✓ Analysis: ${goalAnalysis.tests.length} tests, ${goalAnalysis.criteria.length} criteria\n`);
+  {
+    const sha = await git.commit("chore: goal analysis complete");
+    commits.push(sha);
+    journal.commit("analysis", sha, "chore: goal analysis complete");
+  }
+
+  // Let the analyst pick the branch name — unless the user pinned task.branch.
+  // No fallbacks: if the name is missing, invalid, or collides, fail loud.
+  if (!task.branch) {
+    if (!goalAnalysis.branchName) {
+      throw new Error("analyst did not provide a branchName in its JSON output");
+    }
+    if (!isSafeBranchName(goalAnalysis.branchName)) {
+      throw new Error(`analyst proposed unsafe branch name "${goalAnalysis.branchName}"`);
+    }
+    await git.renameCurrentBranch(goalAnalysis.branchName);
+    journal.branchRenamed(branch, goalAnalysis.branchName);
+    branch = goalAnalysis.branchName;
+    console.log(`[branch] ${branch}`);
+  }
+
+  console.log(`\n✓ Analysis: ${goalAnalysis.tests.length} tests, ${goalAnalysis.criteria.length} criteria, branch=${branch}\n`);
 
   // ═══════════════════════════════════════════════════════════
   // PLAN → EXECUTE → VERIFY LOOP
@@ -182,6 +273,7 @@ export async function orchestrate(task: TaskSpec, config: AgentConfig): Promise<
 
     // ─── PLAN ────────────────────────────────────────────────
 
+    journal.phaseStart("PLAN", iteration);
     console.log(`\n▸ PLAN${tag}\n`);
 
     const planPrompt = isRetry && lastVerification
@@ -202,11 +294,17 @@ export async function orchestrate(task: TaskSpec, config: AgentConfig): Promise<
     }
 
     const totalSteps = buildPlan.waves.reduce((n, w) => n + w.length, 0);
-    commits.push(git.commit(`chore: ${isRetry ? "fix" : "build"} plan (iteration ${iteration})`));
+    {
+      const msg = `chore: ${isRetry ? "fix" : "build"} plan (iteration ${iteration})`;
+      const sha = await git.commit(msg);
+      commits.push(sha);
+      journal.commit(`plan-${iteration}`, sha, msg);
+    }
     console.log(`\n✓ Plan: ${buildPlan.waves.length} waves, ${totalSteps} steps\n`);
 
     // ─── EXECUTE ─────────────────────────────────────────────
 
+    journal.phaseStart("EXECUTE", iteration);
     console.log(`\n▸ EXECUTE${tag}\n`);
 
     const iterationStepResults = await executeWaves(buildPlan, getAgent("builder"), baseOpts, git, commits, errors);
@@ -217,13 +315,19 @@ export async function orchestrate(task: TaskSpec, config: AgentConfig): Promise<
 
     // ─── VERIFY ──────────────────────────────────────────────
 
+    journal.phaseStart("VERIFY", iteration);
     console.log(`\n▸ VERIFY${tag}\n`);
 
     const verifyPrompt = buildVerifyPrompt(task, goalAnalysis, buildPlan, iterationStepResults);
     const verifyResult = await runSubagent(getAgent("verifier"), verifyPrompt, baseOpts);
 
     lastVerification = extractJson<VerificationResult>(verifyResult.output) ?? undefined;
-    commits.push(git.commit(`chore: verification (iteration ${iteration})`));
+    {
+      const msg = `chore: verification (iteration ${iteration})`;
+      const sha = await git.commit(msg);
+      commits.push(sha);
+      journal.commit(`verify-${iteration}`, sha, msg);
+    }
 
     // ─── Check result ────────────────────────────────────────
 
@@ -274,19 +378,157 @@ export async function orchestrate(task: TaskSpec, config: AgentConfig): Promise<
   }
 
   // ── Push if requested ──
+  //
+  // The sandbox produces a git bundle; we hand that bundle to a separate,
+  // throwaway push-container that has the token. The main sandbox never sees
+  // the token; the push container never sees the LLM key.
 
   if (task.pushOnComplete) {
-    try { git.push(); } catch (err) {
+    try {
+      const remoteUrl = config.sandbox?.remoteUrl;
+      const token = await resolvePushToken(config);
+      if (!remoteUrl || !token) {
+        errors.push("Push requested but remoteUrl and (pushToken or githubApp) are required");
+      } else {
+        // Trust the sandbox about the current branch: the agent may have
+        // renamed or switched branches mid-run. We push whatever is actually
+        // checked out right now — but refuse if it's a protected name, to
+        // avoid the agent accidentally pushing onto colab-dev / main / etc.
+        const livePushBranch = await git.getCurrentBranch();
+        if (livePushBranch !== branch) {
+          console.log(`[push] branch changed in sandbox: ${branch} → ${livePushBranch}`);
+        }
+        if (RESERVED_BRANCHES.has(livePushBranch) || livePushBranch === task.sourceBranch) {
+          throw new Error(
+            `refusing to push onto protected branch "${livePushBranch}". ` +
+              `agent must end the run on a feature branch, not the source branch.`,
+          );
+        }
+        branch = livePushBranch;
+
+        console.log("[push] creating bundle in sandbox…");
+        const bundleInfo = await git.createBundle();
+        const bundleHostPath = join(sandbox.bundleHostDir, bundleInfo.path.split("/").pop() || "run.bundle");
+        journal.pushStart(branch, bundleInfo.size);
+        console.log(`[push] pushing ${branch} via isolated push-sandbox…`);
+        const res = pushBundleIsolated({
+          bundleHostPath,
+          remoteUrl,
+          branch,
+          token,
+          pushImage: config.sandbox?.pushImage,
+        });
+        journal.pushDone(branch, res.ok, res.output);
+        if (!res.ok) {
+          errors.push(`Push failed: ${res.output}`);
+        } else {
+          console.log(`[push] done\n${res.output}`);
+
+          // ── Ensure a PR exists (idempotent) ──
+          // Default PR base = the branch the agent started from (usually colab-dev).
+          const prBase = config.sandbox?.prBase ?? task.sourceBranch ?? "colab-dev";
+          if (prBase) {
+            try {
+              const pr = await ensurePullRequest({
+                remoteUrl,
+                head: branch,
+                base: prBase,
+                token,
+                title: config.sandbox?.prTitle ?? task.description.slice(0, 70),
+                body: config.sandbox?.prBody ?? buildDefaultPrBody(task, goalAnalysis, commits),
+              });
+              journal.prEnsured(pr.action, pr.number, pr.url, pr.message);
+              if (pr.action === "created") {
+                console.log(`[pr] created #${pr.number}: ${pr.url}`);
+              } else if (pr.action === "exists") {
+                console.log(`[pr] already open #${pr.number}: ${pr.url}`);
+              } else {
+                errors.push(`PR ensure skipped: ${pr.message}`);
+              }
+            } catch (err) {
+              errors.push(`PR ensure failed: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }
+        }
+      }
+    } catch (err) {
       errors.push(`Push failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
   const success = finalTestsPassed && finalBuildPassed && errors.length === 0;
-  console.log("\n" + "=".repeat(60));
-  console.log(`  ${success ? "✓ SUCCESS" : "✗ FAILED"} after ${iteration - 1} iteration(s)`);
-  console.log("=".repeat(60));
+
+  for (const e of errors) journal.error(e);
+  sandbox.stop();
+  journal.sandboxStop();
+
+  const { summary } = await journal.close(success);
+  printRunSummary(summary, journalDir, branch, summary.pr?.url);
 
   return result(success, branch, commits, errors, allStepResults, iteration - 1, goalAnalysis, buildPlan, finalTestsPassed, finalBuildPassed);
+}
+
+// ═══════════════════════════════════════════════════════════
+// Branch-name validation
+// ═══════════════════════════════════════════════════════════
+
+const RESERVED_BRANCHES = new Set(["main", "master", "dev", "colab-dev", "feat", "fix"]);
+
+function isSafeBranchName(name: string): boolean {
+  if (!name) return false;
+  if (RESERVED_BRANCHES.has(name)) return false;
+  // Allow a-z, 0-9, /, -, . (but not .., and not starting/ending with /)
+  if (!/^[a-z0-9][a-z0-9\-./]*[a-z0-9]$/i.test(name)) return false;
+  if (name.includes("..")) return false;
+  if (name.includes("//")) return false;
+  return true;
+}
+
+// ═══════════════════════════════════════════════════════════
+// Token resolution — App (preferred) → PAT
+// ═══════════════════════════════════════════════════════════
+
+/** Minted installation tokens are cached per-orchestrate to avoid double-minting. */
+const tokenCache = new WeakMap<AgentConfig, string>();
+
+async function resolvePushToken(config: AgentConfig): Promise<string | undefined> {
+  const cached = tokenCache.get(config);
+  if (cached) return cached;
+  if (config.sandbox?.githubApp) {
+    console.log(`[auth] minting installation token for App ${config.sandbox.githubApp.appId}`);
+    const minted = await mintInstallationToken(config.sandbox.githubApp);
+    console.log(`[auth] token minted, expires ${minted.expiresAt}`);
+    tokenCache.set(config, minted.token);
+    return minted.token;
+  }
+  if (config.sandbox?.pushToken) {
+    tokenCache.set(config, config.sandbox.pushToken);
+    return config.sandbox.pushToken;
+  }
+  return undefined;
+}
+
+// ═══════════════════════════════════════════════════════════
+// PR body builder
+// ═══════════════════════════════════════════════════════════
+
+function buildDefaultPrBody(task: TaskSpec, goal: GoalAnalysis | undefined, commits: string[]): string {
+  const parts: string[] = [];
+  parts.push(`## Task`);
+  parts.push(task.description);
+  if (goal?.criteria.length) {
+    parts.push(``);
+    parts.push(`## Acceptance criteria`);
+    for (const c of goal.criteria) parts.push(`- ${c}`);
+  }
+  if (commits.length) {
+    parts.push(``);
+    parts.push(`## Commits`);
+    parts.push(`${commits.length} commit(s) on this branch.`);
+  }
+  parts.push(``);
+  parts.push(`_Generated by oneshot-tdd-agent._`);
+  return parts.join("\n");
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -369,7 +611,7 @@ async function executeWaves(
   plan: BuildPlan,
   builderAgent: AgentDefinition,
   baseOpts: RunSubagentOptions,
-  git: GitOps,
+  git: SandboxGitOps,
   commits: string[],
   errors: string[]
 ): Promise<StepResult[]> {
@@ -386,10 +628,10 @@ async function executeWaves(
       stepResults.push(sr);
 
       if (sr.success) {
-        commits.push(git.commit(`${commitPrefix(step)}: ${step.description}`));
+        commits.push(await git.commit(`${commitPrefix(step)}: ${step.description}`));
       } else {
         errors.push(`Step "${step.id}" failed: ${sr.error ?? "unknown"}`);
-        commits.push(git.commit(`wip: ${step.id} (incomplete)`));
+        commits.push(await git.commit(`wip: ${step.id} (incomplete)`));
       }
     } else {
       const tasks = wave.map((step) => ({ agent: builderAgent, prompt: step.prompt }));
@@ -410,7 +652,7 @@ async function executeWaves(
         }
       }
 
-      commits.push(git.commit(`feat: wave ${waveIdx + 1} (${wave.map((s) => s.id).join(", ")})`));
+      commits.push(await git.commit(`feat: wave ${waveIdx + 1} (${wave.map((s) => s.id).join(", ")})`));
     }
   }
 

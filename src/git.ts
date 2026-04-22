@@ -1,30 +1,47 @@
 /**
  * Git operations for the one-shot agent.
- * Everything flows through git — every phase gets a commit.
+ * Local-fs variant — runs git directly against a host directory.
+ * Every phase gets a commit.
+ *
+ * All methods are async to match the shape of SandboxGitOps (which must
+ * RPC into the sandbox). The local impl just wraps execSync.
  */
 import { execSync } from "node:child_process";
 
-export class GitOps {
+export interface GitLike {
+  init(options?: GitInitOptions): Promise<void>;
+  createBranch(name: string): Promise<void>;
+  commit(message: string): Promise<string>;
+  getCurrentHash(): Promise<string>;
+  getCurrentBranch(): Promise<string>;
+}
+
+export interface GitInitOptions {
+  userName?: string;
+  userEmail?: string;
+  branch?: string;
+  remoteUrl?: string;
+}
+
+export class GitOps implements GitLike {
   constructor(private cwd: string) {}
 
   private run(cmd: string): string {
     return execSync(cmd, { cwd: this.cwd, encoding: "utf-8", timeout: 30_000 }).trim();
   }
 
-  init(): void {
+  async init(_options: GitInitOptions = {}): Promise<void> {
     try {
       this.run("git rev-parse --git-dir");
     } catch {
       this.run("git init");
     }
-    // Ensure git identity is set for this repo
     try {
       this.run("git config user.email");
     } catch {
       this.run('git config user.email "agent@oneshot-tdd.local"');
       this.run('git config user.name "oneshot-tdd-agent"');
     }
-    // Ensure there's at least one commit
     try {
       this.run("git rev-parse HEAD");
     } catch {
@@ -33,7 +50,7 @@ export class GitOps {
     }
   }
 
-  createBranch(name: string): void {
+  async createBranch(name: string): Promise<void> {
     try {
       this.run(`git checkout -b ${name}`);
     } catch {
@@ -41,37 +58,28 @@ export class GitOps {
     }
   }
 
-  stageAll(): void {
+  async commit(message: string): Promise<string> {
     this.run("git add -A");
-  }
-
-  commit(message: string): string {
-    this.stageAll();
-    // Check if there's anything to commit
     const status = this.run("git status --porcelain");
-    if (!status) return this.getCurrentHash();
+    if (!status) return this.getCurrentHashSync();
     this.run(`git commit -m ${JSON.stringify(message)}`);
-    return this.getCurrentHash();
+    return this.getCurrentHashSync();
   }
 
-  getCurrentHash(): string {
+  async getCurrentHash(): Promise<string> {
+    return this.getCurrentHashSync();
+  }
+
+  private getCurrentHashSync(): string {
     return this.run("git rev-parse --short HEAD");
   }
 
-  getCurrentBranch(): string {
+  async getCurrentBranch(): Promise<string> {
     return this.run("git branch --show-current");
   }
 
-  push(remote = "origin"): void {
-    const branch = this.getCurrentBranch();
+  async push(remote = "origin"): Promise<void> {
+    const branch = await this.getCurrentBranch();
     this.run(`git push -u ${remote} ${branch}`);
-  }
-
-  diff(): string {
-    return this.run("git diff HEAD");
-  }
-
-  log(n = 10): string {
-    return this.run(`git log --oneline -${n}`);
   }
 }

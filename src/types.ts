@@ -15,6 +15,12 @@ export interface TaskSpec {
   branch?: string;
   testCommand?: string;
   buildCommand?: string;
+  /** If set, the host clones this repo (using sandbox.pushToken or the minted
+   * App token) and ships the contents into the sandbox as a git bundle before
+   * the agent starts. The sandbox never sees the remote URL or the token. */
+  sourceRepoUrl?: string;
+  /** Branch in sourceRepoUrl to base the agent's work on. Default: "main". */
+  sourceBranch?: string;
 }
 
 // ── Build Plan (output of the planner agent) ────────────────
@@ -54,6 +60,10 @@ export interface GoalAnalysis {
   testFramework: string;
   /** How to verify success */
   verifyCommand: string;
+  /** Semantic branch name for this work, kebab-case with conventional prefix
+   * (e.g. "feat/add-user-auth", "fix/parser-edge-case"). Orchestrator renames
+   * the working branch to this after analysis. */
+  branchName?: string;
 }
 
 export interface TestCase {
@@ -133,4 +143,42 @@ export interface AgentConfig {
   maxTurnsPerAgent?: number;
   /** Max plan→execute→verify loop iterations (default: 3) */
   maxIterations?: number;
+  /** Sandbox configuration. The sandbox is always on — every tool operation
+   * runs inside a Kata microVM. */
+  sandbox?: SandboxConfig;
+}
+
+export interface SandboxConfig {
+  /** Docker image tag for the sandbox daemon. Default: "oneshot-sandbox:latest". */
+  image?: string;
+  /** Docker image tag for the push sandbox. Default: "oneshot-push-sandbox:latest". */
+  pushImage?: string;
+  memoryLimit?: string; // "4g"
+  cpuLimit?: string; // "2"
+  pidsLimit?: number;
+  /** Allow the sandbox outbound internet (needed for npm/pip install). Default true. */
+  allowNetwork?: boolean;
+  /** Wall-clock timeout for the whole run (seconds). Default 3600. */
+  timeoutSec?: number;
+  /** Remote URL to push the final bundle to. If unset, bundle is left on host. */
+  remoteUrl?: string;
+  /** Short-lived token for the push-sandbox. MUST NOT be injected into the main sandbox.
+   * Ignored if `githubApp` is set — the App path mints a fresh installation token per run. */
+  pushToken?: string;
+  /** GitHub App credentials — used to mint an installation token at run start.
+   * Preferred over `pushToken` when both are provided. */
+  githubApp?: {
+    appId: string;
+    installationId: string;
+    /** PEM string or filesystem path to the .pem file. */
+    privateKey: string;
+  };
+  /**
+   * PR auto-creation. After a successful push, if no open PR exists from the
+   * pushed branch to `prBase`, one is created. If a PR already exists, we
+   * no-op and log its URL. Set `prBase` to enable.
+   */
+  prBase?: string; // e.g. "dev" or "main"
+  prTitle?: string; // default: task.description
+  prBody?: string; // default: task summary + commit list
 }

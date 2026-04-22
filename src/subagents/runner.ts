@@ -17,12 +17,20 @@ import {
   type AuthStorage as AuthStorageType,
   type ModelRegistry as ModelRegistryType,
   createAgentSession,
-  createCodingTools,
-  createReadOnlyTools,
+  createBashTool,
+  createEditTool,
+  createFindTool,
+  createGrepTool,
+  createLsTool,
+  createReadTool,
+  createWriteTool,
   DefaultResourceLoader,
   SessionManager,
   SettingsManager,
 } from "@mariozechner/pi-coding-agent";
+import type { AgentHandle, Journal } from "../journal.js";
+import type { SandboxClient } from "../sandbox/client.js";
+import { buildSandboxTools } from "../sandbox/tools-factory.js";
 
 // ── Agent Definition ────────────────────────────────────────
 
@@ -106,6 +114,10 @@ export interface RunSubagentOptions {
   onOutput?: (delta: string) => void;
   /** Custom directory for session logs (default: ~/.pi/agent/sessions/) */
   sessionsDir?: string;
+  /** When set, all tool operations route to this sandbox daemon instead of local fs. */
+  sandboxClient?: SandboxClient;
+  /** Optional journal — receives per-subagent event stream for the run transcript. */
+  journal?: Journal;
 }
 
 /** Run a single subagent with an in-process Pi session. */
@@ -114,7 +126,7 @@ export async function runSubagent(
   prompt: string,
   options: RunSubagentOptions
 ): Promise<SubagentResult> {
-  const { cwd, authStorage, modelRegistry, defaultModel, maxTurns = 30, onOutput, sessionsDir } = options;
+  const { cwd, authStorage, modelRegistry, defaultModel, maxTurns = 30, onOutput, sessionsDir, sandboxClient, journal } = options;
 
   // Resolve model: agent-specific or default
   // Agent model field can be "provider/id" (e.g. "glm-coding/glm-4.5-air") or just "id"
@@ -128,8 +140,13 @@ export async function runSubagent(
     }
   }
 
-  // Tools
-  const tools = resolveTools(agent.tools ?? ["read", "bash", "edit", "write"], cwd);
+  // Tools — honor the frontmatter list exactly (previously: any write tool
+  // silently granted the full write+bash toolset). When a sandbox client is
+  // configured, every tool routes to the sandbox daemon instead of the host fs.
+  const toolNames = agent.tools ?? ["read", "bash", "edit", "write"];
+  const tools = sandboxClient
+    ? buildSandboxTools(sandboxClient, toolNames)
+    : buildLocalTools(toolNames, cwd);
 
   // Resource loader with system prompt
   const loader = new DefaultResourceLoader({
@@ -159,21 +176,34 @@ export async function runSubagent(
   let consecutiveErrors = 0;
   const MAX_CONSECUTIVE_ERRORS = 5;
 
+  const handle: AgentHandle | undefined = journal?.startAgent(agent.name, `${model.provider}/${model.id}`);
+  const toolStartTimes = new Map<string, number>();
+
   session.subscribe((event) => {
     if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
       const delta = event.assistantMessageEvent.delta;
       output += delta;
       onOutput?.(delta);
     }
+    if (event.type === "tool_execution_start") {
+      const ev = event as { toolName?: string; toolCallId?: string; input?: unknown };
+      if (ev.toolCallId) toolStartTimes.set(ev.toolCallId, Date.now());
+      handle?.toolCall(ev.toolName ?? "?", ev.input, ev.toolCallId ?? "");
+    }
     if (event.type === "tool_execution_end") {
-      if (event.isError) {
+      const ev = event as any;
+      if (ev.isError) {
         consecutiveErrors++;
-        const errorPreview = (event.result?.content ?? [])
+        const errorPreview = (ev.result?.content ?? [])
           .filter((p: any) => p.type === "text")
           .map((p: any) => p.text)
           .join("")
           .slice(0, 200) || "unknown error";
-        console.error(`  [${agent.name}] Tool error (${event.toolName}): ${errorPreview}`);
+        console.error(`  [${agent.name}] Tool error (${ev.toolName}): ${errorPreview}`);
+        if (handle && ev.toolCallId) {
+          const started = toolStartTimes.get(ev.toolCallId) ?? Date.now();
+          handle.toolResult(ev.toolCallId, false, Date.now() - started, errorPreview);
+        }
         if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
           console.error(`  [${agent.name}] Aborting: ${consecutiveErrors} consecutive tool errors (stuck in loop)`);
           output += `\nSTEP FAILED: Aborted after ${consecutiveErrors} consecutive tool errors`;
@@ -181,13 +211,37 @@ export async function runSubagent(
         }
       } else {
         consecutiveErrors = 0;
+        if (handle && ev.toolCallId) {
+          const started = toolStartTimes.get(ev.toolCallId) ?? Date.now();
+          const preview = (ev.result?.content ?? [])
+            .filter((p: any) => p.type === "text")
+            .map((p: any) => p.text)
+            .join("")
+            .slice(0, 400);
+          handle.toolResult(ev.toolCallId, true, Date.now() - started, preview);
+        }
       }
     }
     if (event.type === "turn_end") {
       turnCount++;
-      if (turnCount >= maxTurns) {
-        session.abort();
+      handle?.turn();
+      if (turnCount >= maxTurns) session.abort();
+    }
+    // Capture token usage from completed assistant messages
+    if (event.type === "message_end") {
+      const ev = event as any;
+      if (ev.message?.role === "assistant" && ev.message?.usage) {
+        handle?.usage(ev.message.usage);
       }
+    }
+    // Retry events — pi emits these when a provider request is auto-retried
+    if ((event as any).type === "auto_retry_start") {
+      const ev = event as any;
+      handle?.retryStart(ev.attempt ?? 0, ev.reason);
+    }
+    if ((event as any).type === "auto_retry_end") {
+      const ev = event as any;
+      handle?.retryEnd(ev.attempt ?? 0, !ev.error);
     }
   });
 
@@ -196,10 +250,12 @@ export async function runSubagent(
     session.dispose();
 
     const success = !output.includes("STEP FAILED") && !output.includes("VERIFICATION FAILED");
+    handle?.end(success);
     return { agentName: agent.name, output, success, turnCount };
   } catch (err) {
     session.dispose();
     const errorMsg = err instanceof Error ? err.message : String(err);
+    handle?.end(false, errorMsg);
     return {
       agentName: agent.name,
       output: output + `\n\nError: ${errorMsg}`,
@@ -238,10 +294,26 @@ export async function runSubagentsParallel(
 
 // ── Helpers ─────────────────────────────────────────────────
 
-function resolveTools(toolNames: string[], cwd: string) {
-  const hasWrite = toolNames.some((t) => ["edit", "write", "bash"].includes(t));
-  if (hasWrite) return createCodingTools(cwd);
-  return createReadOnlyTools(cwd);
+/**
+ * Build the exact set of tools named in the agent's frontmatter. No more,
+ * no less. Unknown names are dropped with a warning.
+ */
+function buildLocalTools(toolNames: string[], cwd: string): any[] {
+  const want = new Set(toolNames.map((t) => t.trim()).filter(Boolean));
+  const tools: any[] = [];
+  if (want.has("read")) tools.push(createReadTool(cwd));
+  if (want.has("write")) tools.push(createWriteTool(cwd));
+  if (want.has("edit")) tools.push(createEditTool(cwd));
+  if (want.has("ls")) tools.push(createLsTool(cwd));
+  if (want.has("grep")) tools.push(createGrepTool(cwd));
+  if (want.has("find")) tools.push(createFindTool(cwd));
+  if (want.has("bash")) tools.push(createBashTool(cwd));
+  for (const name of want) {
+    if (!["read", "write", "edit", "ls", "grep", "find", "bash"].includes(name)) {
+      console.warn(`[tools] unknown tool name "${name}" ignored`);
+    }
+  }
+  return tools;
 }
 
 /** Resolve a model by "provider/id" or search all providers for "id". */

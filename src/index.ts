@@ -3,14 +3,27 @@
  */
 export { runOneShotAgent } from "./agent.js";
 export { orchestrate } from "./orchestrator.js";
-export { runInContainer, ensureImage } from "./container.js";
 export { runSubagent, runSubagentsParallel, discoverAgents } from "./subagents/runner.js";
 export { discoverSkills, toSdkSkills } from "./skills/loader.js";
 export { GitOps } from "./git.js";
+export type { GitLike, GitInitOptions } from "./git.js";
+export { SandboxClient } from "./sandbox/client.js";
+export { SandboxGitOps } from "./sandbox/sandbox-git.js";
+export { launchSandbox, defaultSandboxLaunchOptions, KATA_RUNTIME, SYSBOX_RUNTIME } from "./sandbox/lifecycle.js";
+export type { SandboxLaunchOptions, RunningSandbox, SandboxRuntime } from "./sandbox/lifecycle.js";
+export { pushBundleIsolated } from "./sandbox/bundle-push.js";
+export { cloneSourceIntoSandbox } from "./sandbox/source-clone.js";
+export { mintInstallationToken, loadAppCredentialsFromEnv } from "./github/app.js";
+export type { GitHubAppCredentials, InstallationToken } from "./github/app.js";
+export { ensurePullRequest, parseRemote } from "./github/pr.js";
+export type { EnsurePrOptions, EnsurePrResult } from "./github/pr.js";
+export { Journal, printRunSummary } from "./journal.js";
+export type { RunSummary } from "./journal.js";
 export type {
   TaskSpec,
   RunResult,
   AgentConfig,
+  SandboxConfig,
   BuildPlan,
   BuildStep,
   GoalAnalysis,

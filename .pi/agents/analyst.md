@@ -25,9 +25,16 @@ You MUST output a single JSON block (```json ... ```) with this exact structure:
   ],
   "architecture": ["key decision 1", "..."],
   "testFramework": "vitest",
-  "verifyCommand": "npm test"
+  "verifyCommand": "npm test",
+  "branchName": "feat/short-kebab-case-name"
 }
 ```
+
+`branchName` MUST be:
+- Short, descriptive, kebab-case
+- Prefixed with a conventional-commit type: `feat/`, `fix/`, `refactor/`, `test/`, `docs/`, `chore/`
+- Not collide with common existing branches (avoid plain `main`, `dev`, `colab-dev`, `master`, `feat`, `fix`)
+- Deterministic enough that re-running the same task produces the same branch (so push + PR are idempotent)
 
 ## Rules
 
