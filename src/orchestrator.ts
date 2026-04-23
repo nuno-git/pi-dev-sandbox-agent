@@ -1,18 +1,25 @@
 /**
- * Orchestrator — the "router agent" that coordinates the full TDD flow.
+ * Orchestrator — plain-code coordinator. NOT an LLM agent.
  *
- * Flow:
- *   1. ANALYZE   →  analyst agent produces GoalAnalysis (runs once)
- *   2. PLAN      →  planner creates a BuildPlan with parallel waves
- *   3. EXECUTE   →  builder agents execute each wave
- *   4. VERIFY    →  verifier runs tests + build
+ * Every decision here is deterministic (for-loops, JSON boolean checks).
+ * The LLM is only called by the four real agents in .pi/agents/:
+ *   analyst, planner, builder, verifier.
+ * This file just sequences them in a fixed state machine:
+ *
+ *   1. ANALYZE   →  call analyst once, parse GoalAnalysis JSON
+ *   2. PLAN      →  call planner, parse BuildPlan JSON
+ *   3. EXECUTE   →  call builder per wave (sequentially or in parallel)
+ *   4. VERIFY    →  call verifier, parse VerificationResult JSON
  *        │
- *        ├─ all pass  → done ✓
- *        └─ issues    → back to PLAN with failure context (loop)
+ *        ├─ testsPassed && buildPassed  → break
+ *        └─ otherwise                    → back to PLAN with fix context
  *
- * The PLAN → EXECUTE → VERIFY loop runs up to maxIterations times.
- * Each iteration, the planner receives the verifier's diagnostics
- * and creates a targeted fix plan instead of rebuilding from scratch.
+ * PLAN → EXECUTE → VERIFY loops up to `maxIterations`. Each retry, the
+ * planner receives the verifier's remainingIssues as context for a
+ * targeted fix plan.
+ *
+ * The orchestrator commits nothing. Every real commit is made by an
+ * agent running `git commit` via bash inside the sandbox.
  */
 import { join } from "node:path";
 import type { Api, Model } from "@mariozechner/pi-ai";
@@ -20,6 +27,7 @@ import { AuthStorage, ModelRegistry } from "@mariozechner/pi-coding-agent";
 import { mintInstallationToken } from "./github/app.js";
 import { ensurePullRequest } from "./github/pr.js";
 import { Journal, printRunSummary } from "./journal.js";
+import { startSimServer, type SimServer } from "./providers/sim.js";
 import { pushBundleIsolated } from "./sandbox/bundle-push.js";
 import { defaultSandboxLaunchOptions, launchSandbox, type RunningSandbox } from "./sandbox/lifecycle.js";
 import { SandboxGitOps } from "./sandbox/sandbox-git.js";
@@ -30,7 +38,7 @@ import {
   runSubagentsParallel,
   type AgentDefinition,
   type RunSubagentOptions,
-} from "./subagents/runner.js";
+} from "./agents/runner.js";
 import type {
   AgentConfig,
   BuildPlan,
@@ -113,9 +121,19 @@ export async function orchestrate(task: TaskSpec, config: AgentConfig): Promise<
       { remoteUrl: task.sourceRepoUrl, branch: sourceBranch, token: cloneToken },
     );
     console.log(`[sandbox] clone complete`);
-  } else {
-    await git.init({ remoteUrl: config.sandbox?.remoteUrl });
   }
+  // Always set git user.name/email inside the sandbox (idempotent — /init
+  // skips `git init` if .git already exists). Without this, agent-run
+  // `git commit` inside the sandbox fails with "Author identity unknown".
+  await git.init({ remoteUrl: config.sandbox?.remoteUrl });
+
+  // Remember where the agent started from so we can ask git what it actually
+  // committed at the end. Capture the SHA of HEAD NOW (after clone + init,
+  // before any agent runs). Everything the agents subsequently commit will
+  // be reachable from HEAD but not from this SHA, which is exactly the
+  // diff we want.
+  const baseSha = await git.getCurrentHash();
+  console.log(`[base] ${baseSha}`);
 
   // Start on a throwaway branch so we never commit onto the source branch
   // (e.g. colab-dev) inside the sandbox. The analyst proposes a semantic name
@@ -135,6 +153,19 @@ export async function orchestrate(task: TaskSpec, config: AgentConfig): Promise<
     authStorage.setRuntimeApiKey("zai", config.glmApiKey);
     const zaiModels = modelRegistry.getAll().filter((m) => m.provider === "zai");
     console.log(`  Z.AI: key set (${zaiModels.length} built-in models available)`);
+  }
+
+  // Optional: failure-simulation proxy for testing retry resilience.
+  // Sits in front of the real Z.AI endpoint and injects random 429/5xx
+  // failures at `failureRate`; on the good path, it forwards to real upstream
+  // so the agents receive real LLM output.
+  let simServer: SimServer | undefined;
+  if (process.env.ONESHOT_SIM_FAILURES === "1") {
+    const failureRate = Number(process.env.ONESHOT_SIM_FAILURE_RATE ?? 0.5);
+    simServer = await startSimServer({ failureRate });
+    modelRegistry.registerProvider("zai", { baseUrl: simServer.baseUrl });
+    journal.write("sim_server_started", { baseUrl: simServer.baseUrl, failureRate });
+    console.log(`[sim] failure-injection proxy on ${simServer.baseUrl} (rate=${failureRate}) — zai/* routed through it`);
   }
 
   // Resolve default model — used only if an agent's .pi/agents/*.md omits a
@@ -237,12 +268,6 @@ export async function orchestrate(task: TaskSpec, config: AgentConfig): Promise<
     return result(false, branch, commits, errors, allStepResults, 0, goalAnalysis, buildPlan);
   }
 
-  {
-    const sha = await git.commit("chore: goal analysis complete");
-    commits.push(sha);
-    journal.commit("analysis", sha, "chore: goal analysis complete");
-  }
-
   // Let the analyst pick the branch name — unless the user pinned task.branch.
   // No fallbacks: if the name is missing, invalid, or collides, fail loud.
   if (!task.branch) {
@@ -294,12 +319,6 @@ export async function orchestrate(task: TaskSpec, config: AgentConfig): Promise<
     }
 
     const totalSteps = buildPlan.waves.reduce((n, w) => n + w.length, 0);
-    {
-      const msg = `chore: ${isRetry ? "fix" : "build"} plan (iteration ${iteration})`;
-      const sha = await git.commit(msg);
-      commits.push(sha);
-      journal.commit(`plan-${iteration}`, sha, msg);
-    }
     console.log(`\n✓ Plan: ${buildPlan.waves.length} waves, ${totalSteps} steps\n`);
 
     // ─── EXECUTE ─────────────────────────────────────────────
@@ -307,7 +326,7 @@ export async function orchestrate(task: TaskSpec, config: AgentConfig): Promise<
     journal.phaseStart("EXECUTE", iteration);
     console.log(`\n▸ EXECUTE${tag}\n`);
 
-    const iterationStepResults = await executeWaves(buildPlan, getAgent("builder"), baseOpts, git, commits, errors);
+    const iterationStepResults = await executeWaves(buildPlan, getAgent("builder"), baseOpts, errors);
     allStepResults.push(...iterationStepResults);
 
     const passed = iterationStepResults.filter((r) => r.success).length;
@@ -322,21 +341,17 @@ export async function orchestrate(task: TaskSpec, config: AgentConfig): Promise<
     const verifyResult = await runSubagent(getAgent("verifier"), verifyPrompt, baseOpts);
 
     lastVerification = extractJson<VerificationResult>(verifyResult.output) ?? undefined;
-    {
-      const msg = `chore: verification (iteration ${iteration})`;
-      const sha = await git.commit(msg);
-      commits.push(sha);
-      journal.commit(`verify-${iteration}`, sha, msg);
-    }
 
     // ─── Check result ────────────────────────────────────────
 
+    // `break` on success so we fall through to the push + PR + journal-close
+    // code after the loop. `continue` to retry. `return` would skip everything.
     if (!lastVerification) {
-      // Couldn't parse structured output — check for text markers
       const textPassed = verifyResult.output.includes("VERIFICATION COMPLETE");
       if (textPassed) {
         console.log(`\n✓ All checks passed on iteration ${iteration}\n`);
-        return result(true, branch, commits, [], allStepResults, iteration, goalAnalysis, buildPlan, true, true);
+        lastVerification = { testsPassed: true, buildPassed: true, fixes: [], remainingIssues: [] };
+        break;
       }
       errors.push(`Verifier output not parseable (iteration ${iteration})`);
       continue;
@@ -344,7 +359,7 @@ export async function orchestrate(task: TaskSpec, config: AgentConfig): Promise<
 
     if (lastVerification.testsPassed && lastVerification.buildPassed) {
       console.log(`\n✓ All checks passed on iteration ${iteration}\n`);
-      return result(true, branch, commits, [], allStepResults, iteration, goalAnalysis, buildPlan, true, true);
+      break;
     }
 
     // Still have issues — log and loop
@@ -406,6 +421,16 @@ export async function orchestrate(task: TaskSpec, config: AgentConfig): Promise<
         }
         branch = livePushBranch;
 
+        // Ask git what the agents actually committed on this branch. Every
+        // sha here came from a builder/verifier running `git commit` via bash
+        // inside the sandbox — the orchestrator commits nothing.
+        const newCommits = await git.listNewCommits(baseSha);
+        for (const c of newCommits.reverse()) {
+          commits.push(c.sha);
+          journal.commit("agent", c.sha, c.message);
+        }
+        console.log(`[commits] ${commits.length} new commit(s) on ${branch}`);
+
         console.log("[push] creating bundle in sandbox…");
         const bundleInfo = await git.createBundle();
         const bundleHostPath = join(sandbox.bundleHostDir, bundleInfo.path.split("/").pop() || "run.bundle");
@@ -429,13 +454,38 @@ export async function orchestrate(task: TaskSpec, config: AgentConfig): Promise<
           const prBase = config.sandbox?.prBase ?? task.sourceBranch ?? "colab-dev";
           if (prBase) {
             try {
+              // Ask the pr-author agent to write a title + body based on the
+              // actual commits/diff. Retry up to 3 times on invalid JSON. If
+              // the caller explicitly set prTitle/prBody, skip the agent.
+              let authoredTitle: string | undefined = config.sandbox?.prTitle;
+              let authoredBody: string | undefined = config.sandbox?.prBody;
+
+              if (!authoredTitle || !authoredBody) {
+                const prPrompt = buildPrAuthorPrompt(baseSha, prBase);
+                for (let attempt = 1; attempt <= 3; attempt++) {
+                  console.log(`[pr-author] attempt ${attempt}/3`);
+                  const result = await runSubagent(getAgent("pr-author"), prPrompt, baseOpts);
+                  const parsed = extractJson<{ title?: string; body?: string }>(result.output);
+                  if (parsed?.title && parsed?.body) {
+                    authoredTitle = authoredTitle ?? parsed.title;
+                    authoredBody = authoredBody ?? parsed.body;
+                    console.log(`[pr-author] ok — title="${authoredTitle.slice(0, 60)}${authoredTitle.length > 60 ? "…" : ""}"`);
+                    break;
+                  }
+                  console.warn(`[pr-author] attempt ${attempt} produced unusable output`);
+                }
+                if (!authoredTitle || !authoredBody) {
+                  throw new Error("pr-author failed to produce a valid title+body after 3 attempts");
+                }
+              }
+
               const pr = await ensurePullRequest({
                 remoteUrl,
                 head: branch,
                 base: prBase,
                 token,
-                title: config.sandbox?.prTitle ?? task.description.slice(0, 70),
-                body: config.sandbox?.prBody ?? buildDefaultPrBody(task, goalAnalysis, commits),
+                title: authoredTitle,
+                body: authoredBody,
               });
               journal.prEnsured(pr.action, pr.number, pr.url, pr.message);
               if (pr.action === "created") {
@@ -461,6 +511,12 @@ export async function orchestrate(task: TaskSpec, config: AgentConfig): Promise<
   for (const e of errors) journal.error(e);
   sandbox.stop();
   journal.sandboxStop();
+  if (simServer) {
+    const simStats = simServer.stats();
+    journal.write("sim_server_stats", { ...simStats });
+    console.log(`[sim] final stats: ${simStats.total} total, ${simStats.failed} injected failures, ${simStats.succeeded} proxied successes, byStatus=${JSON.stringify(simStats.byStatus)}`);
+    await simServer.stop();
+  }
 
   const { summary } = await journal.close(success);
   printRunSummary(summary, journalDir, branch, summary.pr?.url);
@@ -488,29 +544,45 @@ function isSafeBranchName(name: string): boolean {
 // Token resolution — App (preferred) → PAT
 // ═══════════════════════════════════════════════════════════
 
-/** Minted installation tokens are cached per-orchestrate to avoid double-minting. */
-const tokenCache = new WeakMap<AgentConfig, string>();
-
+/**
+ * Resolve a token fresh on every call. App installation tokens expire in ~1h;
+ * a run can easily outlast that (retries, slow provider, etc.), so caching
+ * across the whole run causes auth failures at push time on long runs.
+ * Minting is a single JWT sign + one API call — cheap.
+ */
 async function resolvePushToken(config: AgentConfig): Promise<string | undefined> {
-  const cached = tokenCache.get(config);
-  if (cached) return cached;
   if (config.sandbox?.githubApp) {
-    console.log(`[auth] minting installation token for App ${config.sandbox.githubApp.appId}`);
     const minted = await mintInstallationToken(config.sandbox.githubApp);
-    console.log(`[auth] token minted, expires ${minted.expiresAt}`);
-    tokenCache.set(config, minted.token);
+    console.log(`[auth] minted installation token for App ${config.sandbox.githubApp.appId}, expires ${minted.expiresAt}`);
     return minted.token;
   }
-  if (config.sandbox?.pushToken) {
-    tokenCache.set(config, config.sandbox.pushToken);
-    return config.sandbox.pushToken;
-  }
+  if (config.sandbox?.pushToken) return config.sandbox.pushToken;
   return undefined;
 }
 
 // ═══════════════════════════════════════════════════════════
 // PR body builder
 // ═══════════════════════════════════════════════════════════
+
+function buildPrAuthorPrompt(baseSha: string, prBase: string): string {
+  return [
+    `## Base reference`,
+    ``,
+    `The commits this PR introduces are reachable from HEAD but not from ${baseSha}.`,
+    `This branch will be merged into \`${prBase}\` on the remote.`,
+    ``,
+    `## Commands to inspect the work`,
+    ``,
+    "```bash",
+    `git log --oneline ${baseSha}..HEAD`,
+    `git log ${baseSha}..HEAD`,
+    `git diff --stat ${baseSha}..HEAD`,
+    `git diff ${baseSha}..HEAD -- <path>   # for any interesting file`,
+    "```",
+    ``,
+    `Run these, read any file you need for context, then produce your JSON output.`,
+  ].join("\n");
+}
 
 function buildDefaultPrBody(task: TaskSpec, goal: GoalAnalysis | undefined, commits: string[]): string {
   const parts: string[] = [];
@@ -607,12 +679,16 @@ function buildVerifyPrompt(task: TaskSpec, goal: GoalAnalysis, plan: BuildPlan, 
 // Wave Execution
 // ═══════════════════════════════════════════════════════════
 
+/**
+ * Run each wave of the build plan. The orchestrator does NOT commit —
+ * builder/verifier agents commit their own work inside the sandbox via bash,
+ * as instructed by their `.pi/agents/*.md` prompts. If an agent forgets to
+ * commit, that's their bug to surface, not the orchestrator's to paper over.
+ */
 async function executeWaves(
   plan: BuildPlan,
   builderAgent: AgentDefinition,
   baseOpts: RunSubagentOptions,
-  git: SandboxGitOps,
-  commits: string[],
   errors: string[]
 ): Promise<StepResult[]> {
   const stepResults: StepResult[] = [];
@@ -626,17 +702,10 @@ async function executeWaves(
       const step = wave[0];
       const sr = await executeStep(builderAgent, step, baseOpts);
       stepResults.push(sr);
-
-      if (sr.success) {
-        commits.push(await git.commit(`${commitPrefix(step)}: ${step.description}`));
-      } else {
-        errors.push(`Step "${step.id}" failed: ${sr.error ?? "unknown"}`);
-        commits.push(await git.commit(`wip: ${step.id} (incomplete)`));
-      }
+      if (!sr.success) errors.push(`Step "${step.id}" failed: ${sr.error ?? "unknown"}`);
     } else {
       const tasks = wave.map((step) => ({ agent: builderAgent, prompt: step.prompt }));
       const results = await runSubagentsParallel(tasks, baseOpts);
-
       for (let i = 0; i < wave.length; i++) {
         const step = wave[i];
         const sub = results[i];
@@ -647,12 +716,8 @@ async function executeWaves(
           filesChanged: step.files,
           error: sub.error,
         });
-        if (!sub.success) {
-          errors.push(`Step "${step.id}" failed: ${sub.error ?? "unknown"}`);
-        }
+        if (!sub.success) errors.push(`Step "${step.id}" failed: ${sub.error ?? "unknown"}`);
       }
-
-      commits.push(await git.commit(`feat: wave ${waveIdx + 1} (${wave.map((s) => s.id).join(", ")})`));
     }
   }
 
@@ -668,15 +733,6 @@ async function executeStep(agent: AgentDefinition, step: BuildStep, opts: RunSub
     filesChanged: step.files,
     error: r.error,
   };
-}
-
-function commitPrefix(step: BuildStep): string {
-  const d = step.description.toLowerCase();
-  if (d.includes("test")) return "test";
-  if (d.includes("init") || d.includes("scaffold") || d.includes("config")) return "chore";
-  if (d.includes("refactor")) return "refactor";
-  if (d.includes("fix")) return "fix";
-  return "feat";
 }
 
 // ═══════════════════════════════════════════════════════════

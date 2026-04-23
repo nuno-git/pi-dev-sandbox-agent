@@ -141,12 +141,15 @@ export async function runSubagent(
   }
 
   // Tools — honor the frontmatter list exactly (previously: any write tool
-  // silently granted the full write+bash toolset). When a sandbox client is
-  // configured, every tool routes to the sandbox daemon instead of the host fs.
+  // silently granted the full write+bash toolset). In sandbox mode, pass our
+  // remote-operation ToolDefinitions via `customTools` (they replace pi's
+  // built-ins by name in the tool registry) and use `tools` only to signal
+  // which names are active.
   const toolNames = agent.tools ?? ["read", "bash", "edit", "write"];
-  const tools = sandboxClient
-    ? buildSandboxTools(sandboxClient, toolNames)
-    : buildLocalTools(toolNames, cwd);
+  const sandboxTools = sandboxClient ? buildSandboxTools(sandboxClient, toolNames) : undefined;
+  // (diagnostic removed — the sandboxed tool path is now verified)
+  const tools = sandboxTools ? sandboxTools.activationTools : buildLocalTools(toolNames, cwd);
+  const customTools = sandboxTools?.customTools;
 
   // Resource loader with system prompt
   const loader = new DefaultResourceLoader({
@@ -160,12 +163,23 @@ export async function runSubagent(
     cwd,
     model,
     thinkingLevel: model.reasoning ? "medium" : "off",
-    tools,
+    tools: tools as any,
+    customTools: customTools as any,
     resourceLoader: loader,
     sessionManager: sessionsDir ? SessionManager.create(cwd, sessionsDir) : SessionManager.create(cwd),
     settingsManager: SettingsManager.inMemory({
       compaction: { enabled: true },
-      retry: { enabled: true, maxRetries: 2 },
+      // Keep retrying essentially "as long as the sandbox is alive". The real
+      // stop condition is the sandbox's wall-clock timeout (default 24h) —
+      // pi's retry count only has to not run out before that fires.
+      // maxDelayMs = 24h so pi honours any server-requested Retry-After up to
+      // a full day (some rate-limited providers request hours).
+      retry: {
+        enabled: true,
+        maxRetries: 5000,
+        baseDelayMs: 2000,
+        maxDelayMs: 24 * 60 * 60 * 1000,
+      },
     }),
     authStorage,
     modelRegistry,

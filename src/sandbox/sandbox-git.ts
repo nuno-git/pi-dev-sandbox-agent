@@ -68,6 +68,16 @@ export class SandboxGitOps implements GitLike {
     await this.run(`git branch -m ${shellQuote(newName)}`);
   }
 
+  /** List commits on the current branch that aren't on `baseRef`. Newest first. */
+  async listNewCommits(baseRef: string): Promise<Array<{ sha: string; message: string }>> {
+    const out = await this.run(`git log --pretty=format:%h%x00%s ${shellQuote(baseRef)}..HEAD`);
+    if (!out) return [];
+    return out.split("\n").map((line) => {
+      const [sha, message] = line.split("\0");
+      return { sha, message };
+    });
+  }
+
   async createBundle(name = "run.bundle"): Promise<{ path: string; size: number }> {
     const res = await this.client.post<{ ok: boolean; bundlePath: string; size: number; error?: string }>(
       "/bundle", { refs: ["--all"], name },

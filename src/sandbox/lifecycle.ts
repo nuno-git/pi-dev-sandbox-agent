@@ -62,7 +62,9 @@ export function defaultSandboxLaunchOptions(): SandboxLaunchOptions {
     cpuLimit: process.env.ONESHOT_SANDBOX_CPUS ?? "2",
     pidsLimit: Number(process.env.ONESHOT_SANDBOX_PIDS ?? 8192),
     allowNetwork: (process.env.ONESHOT_SANDBOX_NETWORK ?? "1") !== "0",
-    timeoutSec: Number(process.env.ONESHOT_SANDBOX_TIMEOUT ?? 3600),
+    // 24h default — the idea is "retry through transient failures indefinitely,
+    // but eventually give up". Override with ONESHOT_SANDBOX_TIMEOUT env var.
+    timeoutSec: Number(process.env.ONESHOT_SANDBOX_TIMEOUT ?? 24 * 3600),
   };
 }
 

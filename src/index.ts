@@ -3,7 +3,7 @@
  */
 export { runOneShotAgent } from "./agent.js";
 export { orchestrate } from "./orchestrator.js";
-export { runSubagent, runSubagentsParallel, discoverAgents } from "./subagents/runner.js";
+export { runSubagent, runSubagentsParallel, discoverAgents } from "./agents/runner.js";
 export { discoverSkills, toSdkSkills } from "./skills/loader.js";
 export { GitOps } from "./git.js";
 export type { GitLike, GitInitOptions } from "./git.js";
@@ -33,5 +33,5 @@ export type {
   VerificationIssue,
 } from "./types.js";
 export { getGlmProviderConfig, GLM_PROVIDER, GLM_CODING_BASE_URL, GLM_MODELS } from "./providers/glm.js";
-export type { AgentDefinition, SubagentResult } from "./subagents/runner.js";
+export type { AgentDefinition, SubagentResult } from "./agents/runner.js";
 export type { SkillDefinition } from "./skills/loader.js";

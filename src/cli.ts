@@ -6,8 +6,9 @@
  * and LLM credentials stay on the host. The final push happens from a
  * separate throwaway container that only sees the bundle and the token.
  */
-import { mkdirSync, readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { mkdirSync, readFileSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runOneShotAgent } from "./agent.js";
 import { loadAppCredentialsFromEnv } from "./github/app.js";
@@ -39,7 +40,10 @@ interface ParsedArgs {
 function parseArgs(argv: string[]): ParsedArgs {
   const args = argv.slice(2);
   const result: ParsedArgs = {
-    workDir: resolve(process.cwd(), "workspace"),
+    // The host workDir is used only by pi's resource loader for session
+    // scaffolding — the actual agent workspace lives inside the sandbox
+    // (/workspace). An empty tmpdir per run keeps host state clean.
+    workDir: mkdtempSync(join(tmpdir(), "oneshot-")),
     skillPaths: [],
     push: false,
   };
@@ -138,7 +142,7 @@ All tool operations run inside a Kata microVM. Your LLM key stays on the host.
 Options:
   --task <file|desc>   Task JSON file or inline description
   --lang <language>    Language (default: typescript)
-  --workdir <path>     Host working dir for session logs (default: ./workspace)
+  --workdir <path>     Host scratch dir for pi resource loading (default: tmpdir)
   --model <id>         Default model: "provider/id" or just "id"
   --thinking <level>   off|minimal|low|medium|high (default: medium)
   --glm-key <key>      GLM Coding API key (or set GLM_API_KEY env)
